@@ -1,0 +1,58 @@
+// Data model for PR Explainer. See docs/SPEC.md §4.
+// SQLite for simplicity; switch `provider` to "postgresql" for a multi-instance deploy.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String        @id @default(cuid())
+  githubId     Int           @unique
+  login        String
+  avatarUrl    String?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  sessions     Session[]
+  explanations Explanation[]
+}
+
+/// Server-side session. `id` is the SHA-256 hash of the random cookie value,
+/// so a database leak does not leak usable session cookies.
+model Session {
+  id             String   @id
+  userId         String
+  /// GitHub access token encrypted with AES-256-GCM (see src/lib/crypto.ts)
+  accessTokenEnc String
+  expiresAt      DateTime
+  createdAt      DateTime @default(now())
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+/// One AI explanation of one PR at one head commit, for one user.
+model Explanation {
+  id           String   @id @default(cuid())
+  userId       String
+  owner        String
+  repo         String
+  prNumber     Int
+  prTitle      String
+  headSha      String
+  /// JSON matching ExplanationContent (validated with Zod on write and read)
+  content      String
+  truncated    Boolean  @default(false)
+  filesChanged Int
+  model        String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, owner, repo, prNumber, headSha])
+  @@index([userId, createdAt])
+}

@@ -1,0 +1,363 @@
+openapi: 3.1.0
+info:
+  title: PR Explainer API
+  version: 1.0.0
+  description: |
+    Backend for PR Explainer. Sign in with GitHub, list repositories and pull requests,
+    and generate AI (Gemini) explanations of pull requests.
+
+    **Auth:** session cookie (`sid` in development, `__Host-sid` in production) set by `/auth/callback`.
+    **CSRF:** every non-GET request must carry an `Origin` header equal to `APP_BASE_URL`.
+    **Errors:** always `{ "error": { "code": "...", "message": "..." } }`.
+servers:
+  - url: http://localhost:5173
+    description: Development (Vite proxy → Express)
+  - url: http://localhost:3000
+    description: Docker / production build
+tags:
+  - name: system
+  - name: auth
+  - name: github
+  - name: explanations
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: sid
+
+  parameters:
+    Owner:
+      name: owner
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+    Repo:
+      name: repo
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+    Number:
+      name: number
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 1 }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                [
+                  VALIDATION_ERROR,
+                  UNAUTHENTICATED,
+                  FORBIDDEN_ORIGIN,
+                  GITHUB_FORBIDDEN,
+                  NOT_FOUND,
+                  RATE_LIMITED,
+                  GITHUB_ERROR,
+                  AI_ERROR,
+                  AI_BAD_OUTPUT,
+                  INTERNAL,
+                ]
+            message: { type: string }
+
+    Me:
+      type: object
+      required: [id, login]
+      properties:
+        id: { type: string }
+        login: { type: string }
+        avatarUrl: { type: [string, 'null'] }
+
+    Repo:
+      type: object
+      properties:
+        owner: { type: string }
+        name: { type: string }
+        fullName: { type: string }
+        private: { type: boolean }
+        description: { type: [string, 'null'] }
+        language: { type: [string, 'null'] }
+        updatedAt: { type: string, format: date-time }
+
+    PullSummary:
+      type: object
+      properties:
+        number: { type: integer }
+        title: { type: string }
+        state: { type: string, enum: [open, closed] }
+        draft: { type: boolean }
+        merged: { type: boolean }
+        author: { type: [string, 'null'] }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    PullDetail:
+      allOf:
+        - $ref: '#/components/schemas/PullSummary'
+        - type: object
+          properties:
+            body: { type: [string, 'null'] }
+            htmlUrl: { type: string, format: uri }
+            headSha: { type: string }
+            baseRef: { type: string }
+            headRef: { type: string }
+            additions: { type: integer }
+            deletions: { type: integer }
+            changedFiles: { type: integer }
+
+    RiskLevel:
+      type: string
+      enum: [low, medium, high]
+
+    ExplanationContent:
+      type: object
+      required: [summary, keyChanges, risks, suggestedTests, overallRisk]
+      properties:
+        summary: { type: string, maxLength: 1500 }
+        keyChanges: { type: array, maxItems: 10, items: { type: string, maxLength: 500 } }
+        risks:
+          type: array
+          maxItems: 10
+          items:
+            type: object
+            required: [level, description]
+            properties:
+              level: { $ref: '#/components/schemas/RiskLevel' }
+              description: { type: string, maxLength: 500 }
+        suggestedTests: { type: array, maxItems: 10, items: { type: string, maxLength: 500 } }
+        overallRisk: { $ref: '#/components/schemas/RiskLevel' }
+
+    Explanation:
+      type: object
+      properties:
+        id: { type: string }
+        owner: { type: string }
+        repo: { type: string }
+        prNumber: { type: integer }
+        prTitle: { type: string }
+        headSha: { type: string }
+        content: { $ref: '#/components/schemas/ExplanationContent' }
+        truncated: { type: boolean, description: True if the diff was cut to fit the size budget }
+        filesChanged: { type: integer }
+        model: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        cached: { type: boolean, description: True if served from the database without calling the AI }
+
+  responses:
+    Unauthenticated:
+      description: Not signed in or session expired
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    BadRequest:
+      description: Invalid input
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NotFound:
+      description: Not found (or no access)
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    RateLimited:
+      description: Too many requests (ours, GitHub's or Gemini's)
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Upstream:
+      description: GitHub or Gemini failed
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+security:
+  - sessionCookie: []
+
+paths:
+  /api/health:
+    get:
+      tags: [system]
+      summary: Liveness probe
+      security: []
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { type: object, properties: { status: { type: string, const: ok } } } } }
+
+  /api/openapi.yaml:
+    get:
+      tags: [system]
+      summary: This contract
+      security: []
+      responses:
+        '200': { description: OpenAPI YAML }
+
+  /auth/login:
+    get:
+      tags: [auth]
+      summary: Start GitHub sign-in
+      description: Sets a short-lived encrypted `oauth_tx` cookie (state + PKCE verifier) and redirects to GitHub.
+      security: []
+      responses:
+        '302': { description: Redirect to github.com/login/oauth/authorize }
+
+  /auth/callback:
+    get:
+      tags: [auth]
+      summary: GitHub OAuth callback
+      description: |
+        Verifies `state`, exchanges `code` (+ PKCE verifier) for a token, creates the session cookie
+        and redirects to the app. On failure redirects to `/?login_error=<code>`
+        (`invalid_state`, `access_denied`, `login_failed`, `invalid_request`, `github_error`).
+      security: []
+      parameters:
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+        - { name: error, in: query, schema: { type: string } }
+      responses:
+        '302': { description: Redirect to the app }
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      summary: Sign out
+      responses:
+        '204': { description: Signed out }
+        '403': { description: Foreign origin, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /api/me:
+    get:
+      tags: [auth]
+      summary: Current user
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Me' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+
+  /api/repos:
+    get:
+      tags: [github]
+      summary: The signed-in user's repositories (30 per page, recently updated first)
+      parameters: [{ $ref: '#/components/parameters/Page' }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Repo' } }
+                  page: { type: integer }
+                  hasNextPage: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/Upstream' }
+
+  /api/repos/{owner}/{repo}/pulls:
+    get:
+      tags: [github]
+      summary: Pull requests of a repository (20 per page)
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - { $ref: '#/components/parameters/Page' }
+        - { name: state, in: query, schema: { type: string, enum: [open, closed], default: open } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/PullSummary' } }
+                  page: { type: integer }
+                  hasNextPage: { type: boolean }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/repos/{owner}/{repo}/pulls/{number}:
+    get:
+      tags: [github]
+      summary: Pull request details plus the saved explanation for its current head commit (if any)
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - { $ref: '#/components/parameters/Number' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  pull: { $ref: '#/components/schemas/PullDetail' }
+                  explanation:
+                    oneOf:
+                      - $ref: '#/components/schemas/Explanation'
+                      - type: 'null'
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/repos/{owner}/{repo}/pulls/{number}/explain:
+    post:
+      tags: [explanations]
+      summary: Explain a pull request with Gemini (cached per head commit)
+      description: Rate limited to 10 requests per minute per user.
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - { $ref: '#/components/parameters/Number' }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                refresh: { type: boolean, description: Ignore the cache and call the AI again }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Explanation' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { description: Foreign origin, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/Upstream' }
+
+  /api/explanations:
+    get:
+      tags: [explanations]
+      summary: The signed-in user's explanation history (20 per page, newest first)
+      parameters: [{ $ref: '#/components/parameters/Page' }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Explanation' } }
+                  page: { type: integer }
+                  hasNextPage: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+
+  /api/explanations/{id}:
+    get:
+      tags: [explanations]
+      summary: One explanation (only your own)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Explanation' } } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }

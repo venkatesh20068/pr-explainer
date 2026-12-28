@@ -1,0 +1,19 @@
+# Run the production build locally:  docker compose up --build   →  http://localhost:3000
+# Your GitHub OAuth App must allow the callback http://localhost:3000/auth/callback
+services:
+  app:
+    build: .
+    image: pr-explainer:latest
+    ports:
+      - '3000:3000'
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      APP_BASE_URL: http://localhost:3000
+      DATABASE_URL: file:/data/app.db
+    volumes:
+      - pr-explainer-data:/data
+    restart: unless-stopped
+
+volumes:
+  pr-explainer-data:

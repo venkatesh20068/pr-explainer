@@ -1,0 +1,30 @@
+# Render Blueprint (https://render.com/docs/blueprint-spec)
+# New → Blueprint → pick this repo. Then fill in the secret env vars in the dashboard.
+services:
+  - type: web
+    name: pr-explainer
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_BASE_URL
+        sync: false # e.g. https://pr-explainer.onrender.com
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: GITHUB_SCOPES
+        value: read:user
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      # Free plan has no persistent disk: the SQLite file resets on each deploy (fine for a demo).
+      # On a paid plan, add a disk mounted at /data to keep data.
+      - key: DATABASE_URL
+        value: file:/tmp/app.db
